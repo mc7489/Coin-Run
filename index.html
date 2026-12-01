@@ -1,0 +1,1077 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Coin Run — a 4-level browser platformer</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: radial-gradient(120% 120% at 50% 0%, #1a2438 0%, #080b12 75%);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-user-select: none; user-select: none;
+  }
+  #wrap { position: fixed; inset: 0; display: grid; place-items: center; padding: 10px; }
+  #stage {
+    position: relative;
+    width: min(100%, calc((100dvh - 20px) * 16 / 9));
+    aspect-ratio: 16 / 9;
+    border-radius: 16px; overflow: hidden;
+    box-shadow: 0 24px 70px rgba(0,0,0,.6), 0 0 0 1px rgba(255,255,255,.09);
+  }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #touch { position: absolute; left: 0; right: 0; bottom: 0; height: 40%; display: none; }
+  .pad {
+    position: absolute; bottom: 16px; display: grid; place-items: center;
+    width: 74px; height: 74px; border-radius: 50%;
+    color: #fff; font-size: 24px; font-weight: 800;
+    background: rgba(10,18,32,.42); border: 1px solid rgba(255,255,255,.3);
+    -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  }
+  .pad.on { background: rgba(255,255,255,.34); }
+  #btnLeft { left: 16px; } #btnRight { left: 106px; }
+  #btnJump { right: 18px; width: 92px; height: 92px; font-size: 14px; letter-spacing: .08em; }
+  @media (pointer: coarse) { #touch { display: block; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="stage">
+    <canvas id="game" width="960" height="540" aria-label="Coin Run platformer game"></canvas>
+    <div id="touch">
+      <div class="pad" id="btnLeft" aria-hidden="true">&#9664;</div>
+      <div class="pad" id="btnRight" aria-hidden="true">&#9654;</div>
+      <div class="pad" id="btnJump" aria-hidden="true">JUMP</div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ *
+   *  Canvas + constants
+   * ------------------------------------------------------------------ */
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d', { alpha: false });
+  var W = 960, H = 540;
+  var DPR = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+
+  var GROUND_Y = 460;
+  var COYOTE = 0.10;
+  var JUMP_BUF = 0.12;
+
+  function FONT(px, weight) {
+    return (weight || 800) + ' ' + px + 'px ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function overlaps(a, b) {
+    return a.x + a.w > b.x + 0.01 && a.x < b.x + b.w - 0.01 &&
+           a.y + a.h > b.y + 0.01 && a.y < b.y + b.h - 0.01;
+  }
+  function rr(x, y, w, h, r) {
+    var rad = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Sound (tiny synth, no assets)
+   * ------------------------------------------------------------------ */
+  var actx = null;
+  function initAudio() {
+    if (actx) return;
+    try { actx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch (e) { actx = null; }
+  }
+  function tone(freq, dur, type, vol, toFreq) {
+    if (!actx) return;
+    var t0 = actx.currentTime;
+    var o = actx.createOscillator(), g = actx.createGain();
+    o.type = type || 'square';
+    o.frequency.setValueAtTime(freq, t0);
+    if (toFreq) o.frequency.exponentialRampToValueAtTime(toFreq, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol || 0.05, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(actx.destination);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  }
+  var sfx = {
+    jump: function () { tone(430, 0.13, 'square', 0.04, 700); },
+    land: function () { tone(150, 0.08, 'sine', 0.045, 90); },
+    coin: function () {
+      tone(1050, 0.06, 'square', 0.032);
+      setTimeout(function () { tone(1560, 0.09, 'square', 0.028); }, 55);
+    },
+    clear: function () {
+      [660, 880, 1100, 1320, 1560].forEach(function (f, i) {
+        setTimeout(function () { tone(f, 0.2, 'triangle', 0.05); }, i * 100);
+      });
+    },
+    respawn: function () { tone(320, 0.18, 'sine', 0.045, 160); }
+  };
+
+  /* ------------------------------------------------------------------ *
+   *  Level data:  grounds [x, width]   plats [x, topY, width]
+   * ------------------------------------------------------------------ */
+  var LEVELS = [
+    {
+      name: 'Sunny Meadow',
+      worldW: 6410,
+      flagX: 6250,
+      theme: {
+        sky: ['#4fbdf0', '#d4f0ff'],
+        orb: { x: 0.79, y: 0.17, r: 46, core: '#fff7cc', glow: 'rgba(255,246,190,.55)' },
+        cloud: 'rgba(255,255,255,.9)',
+        hillsFar: '#93dcaa', hillsNear: '#5fc47d',
+        grass: '#5fc94a', grassDark: '#3f9c34',
+        dirt: '#b9804f', dirtDark: '#8a5a34',
+        speck: 'rgba(88,52,22,.15)'
+      },
+      grounds: [[0, 700], [850, 620], [1620, 700], [2470, 560], [3180, 660], [3990, 520], [4660, 700], [5510, 900]],
+      plats: [
+        [240, 360, 110], [430, 300, 100], [620, 360, 110],
+        [900, 350, 100], [1080, 280, 100], [1270, 355, 110],
+        [1700, 360, 110], [1880, 285, 100], [2060, 360, 120],
+        [2560, 355, 110], [2740, 280, 100], [2920, 355, 100],
+        [3260, 360, 110], [3440, 285, 100], [3620, 360, 110],
+        [4060, 355, 110], [4240, 275, 100], [4420, 355, 100],
+        [4760, 360, 110], [4940, 285, 100], [5120, 360, 120],
+        [5600, 355, 110], [5780, 280, 110], [5960, 355, 110]
+      ],
+      groundCoins: [140, 210, 960, 1200, 1750, 2000, 2550, 2850, 3260, 3600, 4060, 4300, 4760, 5000, 5300, 5600, 5900, 6150]
+    },
+    {
+      name: 'Sunset Dunes',
+      worldW: 6200,
+      flagX: 6100,
+      theme: {
+        sky: ['#ff8a5c', '#ffe3b8'],
+        orb: { x: 0.26, y: 0.62, r: 62, core: '#ffd98a', glow: 'rgba(255,190,120,.55)' },
+        cloud: 'rgba(255,236,214,.72)',
+        hillsFar: '#d68a63', hillsNear: '#a9523c',
+        grass: '#f2c76a', grassDark: '#d9a545',
+        dirt: '#c08a4e', dirtDark: '#8f6338',
+        speck: 'rgba(96,60,26,.16)'
+      },
+      grounds: [[0, 560], [700, 460], [1300, 420], [1860, 440], [2440, 380], [2960, 420], [3520, 400], [4060, 440], [4640, 380], [5160, 560], [5860, 340]],
+      plats: [
+        [200, 360, 90], [370, 270, 80], [560, 360, 90],
+        [760, 355, 85], [930, 270, 75], [1100, 355, 85],
+        [1360, 360, 85], [1530, 270, 75], [1700, 360, 85],
+        [1920, 355, 80], [2090, 265, 75], [2260, 355, 80],
+        [2500, 360, 80], [2660, 275, 70],
+        [3020, 355, 85], [3190, 265, 75], [3360, 355, 85],
+        [3580, 360, 80], [3750, 270, 70],
+        [4120, 355, 80], [4290, 265, 70], [4460, 355, 80],
+        [4700, 360, 80], [4870, 270, 70],
+        [5220, 355, 85], [5390, 265, 75], [5560, 355, 85],
+        [5900, 355, 90]
+      ],
+      groundCoins: [130, 300, 780, 980, 1380, 1600, 1950, 2150, 2500, 2700, 3050, 3250, 3600, 3800, 4150, 4350, 4750, 4950, 5250, 5450, 5650, 5900, 6050]
+    },
+    {
+      name: 'Moonlit Peaks',
+      worldW: 6500,
+      flagX: 6340,
+      theme: {
+        sky: ['#0d1531', '#3a2f66'],
+        stars: true,
+        orb: { x: 0.8, y: 0.16, r: 40, core: '#eef3ff', glow: 'rgba(190,210,255,.35)',
+               craters: [[-0.3, -0.2, 0.16], [0.25, 0.1, 0.2], [-0.05, 0.42, 0.12]] },
+        cloud: 'rgba(180,195,255,.13)',
+        hillsFar: '#2c2b58', hillsNear: '#1d1d3e',
+        grass: '#7d6ce6', grassDark: '#5546b8',
+        dirt: '#3a3160', dirtDark: '#272044',
+        speck: 'rgba(180,170,255,.10)'
+      },
+      grounds: [[0, 420], [570, 340], [1060, 320], [1530, 300], [1980, 320], [2450, 300], [2900, 320], [3370, 280], [3800, 300], [4250, 300], [4700, 280], [5130, 300], [5580, 300], [6030, 470]],
+      plats: [
+        [160, 360, 80], [330, 270, 70], [500, 350, 70],
+        [620, 355, 70], [790, 265, 65], [960, 350, 65],
+        [1110, 355, 70], [1280, 265, 60],
+        [1580, 350, 70], [1750, 265, 60], [1920, 350, 70],
+        [2030, 355, 70], [2200, 265, 60],
+        [2500, 355, 65], [2670, 265, 60],
+        [2950, 350, 65], [3120, 260, 60], [3190, 170, 70],
+        [3420, 350, 70], [3590, 260, 60],
+        [3850, 350, 70], [4020, 260, 60],
+        [4300, 350, 65], [4470, 260, 60], [4540, 170, 60],
+        [4750, 350, 65], [4920, 260, 60],
+        [5180, 350, 70], [5350, 260, 60],
+        [5630, 350, 70], [5800, 260, 60], [5870, 170, 60],
+        [6100, 350, 70], [6270, 260, 60]
+      ],
+      groundCoins: [110, 300, 620, 820, 1100, 1300, 1580, 1750, 2020, 2200, 2500, 2700, 2950, 3150, 3420, 3600, 3850, 4050, 4300, 4500, 4750, 4950, 5180, 5380, 5630, 5830, 6100, 6300]
+    },
+    {
+      name: 'Ember Hollow',
+      worldW: 7000,
+      flagX: 6860,
+      theme: {
+        sky: ['#1b0812', '#6d1f2c'],
+        stars: true,
+        orb: { x: 0.2, y: 0.5, r: 58, core: '#ff8a3c', glow: 'rgba(255,110,40,.42)' },
+        cloud: 'rgba(255,150,110,.10)',
+        hillsFar: '#4a1b28', hillsNear: '#2c1019',
+        grass: '#e2643a', grassDark: '#a83f22',
+        dirt: '#3d1b22', dirtDark: '#271016',
+        speck: 'rgba(255,140,90,.10)'
+      },
+      grounds: [[0, 380], [530, 300], [980, 280], [1410, 260], [1820, 300], [2270, 260], [2680, 280], [3110, 260], [3520, 300], [3970, 260], [4380, 280], [4810, 260], [5220, 300], [5670, 260], [6080, 300], [6530, 470]],
+      plats: [
+        [150, 355, 65], [300, 265, 60], [450, 355, 60],
+        [570, 350, 60], [720, 260, 55],
+        [1020, 350, 60], [1170, 260, 60], [1230, 170, 60],
+        [1460, 350, 60], [1610, 260, 55],
+        [1870, 350, 60], [2020, 260, 55],
+        [2320, 350, 55], [2470, 260, 55],
+        [2730, 350, 60], [2880, 260, 55],
+        [3160, 350, 60], [3310, 260, 55], [3370, 170, 55],
+        [3570, 350, 60], [3720, 260, 55],
+        [4020, 350, 60], [4170, 260, 55],
+        [4430, 350, 60], [4580, 260, 55], [4640, 170, 55],
+        [4860, 350, 60], [5010, 260, 55],
+        [5270, 350, 60], [5420, 260, 55],
+        [5720, 350, 60], [5870, 260, 55], [5930, 170, 55],
+        [6120, 350, 60], [6270, 260, 55],
+        [6560, 350, 60], [6710, 260, 60], [6860, 350, 60]
+      ],
+      groundCoins: [100, 250, 600, 750, 1050, 1200, 1470, 1620, 1880, 2050, 2330, 2480, 2740, 2900, 3170, 3330, 3580, 3750, 4030, 4200, 4440, 4600, 4870, 5030, 5280, 5450, 5730, 5900, 6180, 6340, 6600, 6750, 6900]
+    }
+  ];
+
+  /* deterministic little rng for dirt speckles */
+  var rngState = 987654321;
+  function rnd() {
+    rngState = (rngState * 1664525 + 1013904223) % 4294967296;
+    return rngState / 4294967296;
+  }
+
+  function buildLevel(def) {
+    var solids = [];
+    var dots = [];
+    def.grounds.forEach(function (g) {
+      var s = { x: g[0], y: GROUND_Y, w: g[1], h: H - GROUND_Y, ground: true };
+      solids.push(s);
+      var n = Math.max(3, Math.floor(g[1] / 26));
+      for (var i = 0; i < n; i++) {
+        s.dots = s.dots || [];
+        s.dots.push({ x: s.x + 10 + rnd() * (s.w - 20), y: s.y + 26 + rnd() * (s.h - 36), r: 1.4 + rnd() * 2.6 });
+      }
+    });
+    def.plats.forEach(function (p) {
+      var s = { x: p[0], y: p[1], w: p[2], h: 24 };
+      s.dots = [];
+      var n = Math.max(1, Math.floor(p[2] / 45));
+      for (var i = 0; i < n; i++) {
+        s.dots.push({ x: s.x + 8 + rnd() * (s.w - 16), y: s.y + 17 + rnd() * 4, r: 1 + rnd() * 1.8 });
+      }
+      solids.push(s);
+    });
+    solids.push({ x: -90, y: -500, w: 90, h: H + 900, wall: true });
+    solids.push({ x: def.worldW, y: -500, w: 90, h: H + 900, wall: true });
+
+    var coins = [];
+    def.plats.forEach(function (p) {
+      coins.push({ x: Math.round(p[0] + p[2] * 0.3), y: p[1] - 42, taken: false });
+      coins.push({ x: Math.round(p[0] + p[2] * 0.7), y: p[1] - 42, taken: false });
+    });
+    for (var i = 0; i < def.grounds.length - 1; i++) {
+      var a = def.grounds[i], b = def.grounds[i + 1];
+      var cx = Math.round((a[0] + a[1] + b[0]) / 2);
+      coins.push({ x: cx - 30, y: 372, taken: false });
+      coins.push({ x: cx, y: 324, taken: false });
+      coins.push({ x: cx + 30, y: 372, taken: false });
+    }
+    def.groundCoins.forEach(function (x) {
+      coins.push({ x: x, y: GROUND_Y - 40, taken: false });
+    });
+    coins.forEach(function (c, i) { c.phase = i * 0.62; });
+
+    return { solids: solids, coins: coins };
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Stars / clouds (once)
+   * ------------------------------------------------------------------ */
+  var stars = [];
+  for (var si = 0; si < 90; si++) {
+    stars.push({
+      x: (si * 317 + 41) % W,
+      y: (si * 193 + 23) % 330,
+      r: 0.6 + ((si * 71) % 13) / 10,
+      p: si * 0.7
+    });
+  }
+  var cloudSeeds = [];
+  for (var ci = 0; ci < 7; ci++) {
+    cloudSeeds.push({ x: ci * 240 + 40, y: 46 + ((ci * 53) % 110), s: 0.72 + (ci % 3) * 0.24 });
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Game state
+   * ------------------------------------------------------------------ */
+  var state = 'title';
+  var levelIndex = 0;
+  var level = null;
+  var theme = LEVELS[0].theme;
+  var collected = 0;
+  var levelTime = 0;
+  var totalCoins = 0;
+  var totalTime = 0;
+  var totalPossible = 0;
+  var cam = { x: 0 };
+  var particles = [];
+  var lastSafe = { x: 110, y: GROUND_Y - 44 };
+
+  var player = {
+    x: 110, y: GROUND_Y - 44, w: 32, h: 44,
+    vx: 0, vy: 0, onGround: true, facing: 1,
+    sx: 1, sy: 1, coyote: 0, jumpBuf: 0
+  };
+  var keys = { left: false, right: false, jump: false };
+
+  LEVELS.forEach(function (d) { totalPossible += buildLevel(d).coins.length; });
+
+  function loadLevel(i) {
+    levelIndex = i;
+    var def = LEVELS[i];
+    var built = buildLevel(def);
+    level = {
+      name: def.name, worldW: def.worldW, flagX: def.flagX,
+      theme: def.theme, solids: built.solids, coins: built.coins
+    };
+    theme = def.theme;
+    collected = 0;
+    levelTime = 0;
+    particles.length = 0;
+    cam.x = 0;
+    player.x = 120;
+    player.y = GROUND_Y - player.h;
+    player.vx = 0; player.vy = 0;
+    player.onGround = true;
+    player.facing = 1;
+    player.sx = 1; player.sy = 1;
+    player.coyote = 0; player.jumpBuf = 0;
+    lastSafe = { x: player.x, y: player.y };
+    keys.left = keys.right = keys.jump = false;
+  }
+
+  function startGame() {
+    totalCoins = 0;
+    totalTime = 0;
+    loadLevel(0);
+    state = 'play';
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Particles
+   * ------------------------------------------------------------------ */
+  function burst(x, y, n, color, spread, vy0, g) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var life = 0.4 + Math.random() * 0.4;
+      particles.push({
+        x: x, y: y,
+        vx: Math.cos(a) * spread * (0.4 + Math.random() * 0.7),
+        vy: (vy0 || -50) + Math.sin(a) * spread * 0.6,
+        life: life, max: life,
+        r: 2 + Math.random() * 3,
+        color: color,
+        g: g === undefined ? 620 : g
+      });
+    }
+  }
+  function sparkle(x, y) {
+    for (var i = 0; i < 10; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var life = 0.3 + Math.random() * 0.35;
+      particles.push({
+        x: x, y: y,
+        vx: Math.cos(a) * 130, vy: Math.sin(a) * 130 - 60,
+        life: life, max: life, r: 1.6 + Math.random() * 2.2,
+        color: '#ffe27a', g: 420
+      });
+    }
+  }
+  function updateParticles(dt) {
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var q = particles[i];
+      q.life -= dt;
+      if (q.life <= 0) { particles.splice(i, 1); continue; }
+      q.vy += q.g * dt;
+      q.x += q.vx * dt;
+      q.y += q.vy * dt;
+    }
+  }
+  function drawParticles() {
+    for (var i = 0; i < particles.length; i++) {
+      var q = particles[i];
+      ctx.globalAlpha = Math.max(0, q.life / q.max);
+      ctx.fillStyle = q.color;
+      ctx.beginPath();
+      ctx.arc(q.x, q.y, q.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Physics
+   * ------------------------------------------------------------------ */
+  function stepPhysics(dt) {
+    if (state !== 'play') return;
+    var p = player;
+    var ACC = 2800, MAX = 330, FRIC = 3000, AIRACC = 1900, GRAV = 2100, JUMP = 730;
+
+    var dir = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    if (dir !== 0) {
+      p.vx += dir * (p.onGround ? ACC : AIRACC) * dt;
+      p.facing = dir;
+    } else if (p.onGround) {
+      var f = FRIC * dt;
+      if (Math.abs(p.vx) <= f) p.vx = 0;
+      else p.vx -= Math.sign(p.vx) * f;
+    } else {
+      p.vx *= 1 - Math.min(0.5, 1.1 * dt);
+    }
+    p.vx = clamp(p.vx, -MAX, MAX);
+
+    p.jumpBuf = Math.max(0, p.jumpBuf - dt);
+    p.coyote = p.onGround ? COYOTE : Math.max(0, p.coyote - dt);
+
+    if (p.jumpBuf > 0 && p.coyote > 0) {
+      p.vy = -JUMP;
+      p.onGround = false;
+      p.jumpBuf = 0;
+      p.coyote = 0;
+      p.sx = 0.82; p.sy = 1.22;
+      sfx.jump();
+      burst(p.x + p.w / 2, p.y + p.h, 6, 'rgba(255,255,255,.85)', 90, -40);
+    }
+    if (!keys.jump && p.vy < -260) p.vy = -260;
+
+    p.vy = Math.min(1500, p.vy + GRAV * dt);
+
+    var wasGround = p.onGround;
+    p.onGround = false;
+
+    // horizontal
+    p.x += p.vx * dt;
+    for (var i = 0; i < level.solids.length; i++) {
+      var s = level.solids[i];
+      if (overlaps(p, s)) {
+        if (p.vx > 0) p.x = s.x - p.w;
+        else if (p.vx < 0) p.x = s.x + s.w;
+        p.vx = 0;
+      }
+    }
+    // vertical
+    p.y += p.vy * dt;
+    for (var j = 0; j < level.solids.length; j++) {
+      var t = level.solids[j];
+      if (overlaps(p, t)) {
+        if (p.vy > 0) { p.y = t.y - p.h; p.vy = 0; p.onGround = true; }
+        else if (p.vy < 0) { p.y = t.y + t.h; p.vy = 0; }
+      }
+    }
+
+    if (!wasGround && p.onGround) {
+      p.sx = 1.22; p.sy = 0.8;
+      burst(p.x + p.w / 2, p.y + p.h, 7, 'rgba(255,255,255,.8)', 110, -60);
+      sfx.land();
+    }
+    if (p.onGround) lastSafe = { x: p.x, y: p.y - 4 };
+
+    p.sx = lerp(p.sx, 1, Math.min(1, dt * 16));
+    p.sy = lerp(p.sy, 1, Math.min(1, dt * 16));
+
+    // coins
+    var cx = p.x + p.w / 2, cy = p.y + p.h / 2;
+    for (var k = 0; k < level.coins.length; k++) {
+      var c = level.coins[k];
+      if (c.taken) continue;
+      if (Math.abs(c.x - cx) < 22 && Math.abs(c.y - cy) < 26) {
+        c.taken = true;
+        collected++;
+        sfx.coin();
+        sparkle(c.x, c.y);
+      }
+    }
+
+    if (p.y > H + 140) respawn();
+    else if (cx > level.flagX) clearLevel();
+  }
+
+  function respawn() {
+    player.x = lastSafe.x;
+    player.y = lastSafe.y;
+    player.vx = 0; player.vy = 0;
+    player.sx = 1; player.sy = 1;
+    burst(player.x + player.w / 2, player.y + player.h / 2, 14, 'rgba(255,255,255,.9)', 200, -80, 200);
+    sfx.respawn();
+  }
+
+  function clearLevel() {
+    totalCoins += collected;
+    totalTime += levelTime;
+    sfx.clear();
+    burst(player.x + player.w / 2, player.y + player.h / 2, 34, '#ffe27a', 320, -260, 620);
+    burst(player.x + player.w / 2, player.y + player.h / 2, 20, '#ffffff', 260, -200, 620);
+    state = levelIndex === LEVELS.length - 1 ? 'complete' : 'levelclear';
+  }
+
+  function nextLevel() {
+    loadLevel(levelIndex + 1);
+    state = 'play';
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Update
+   * ------------------------------------------------------------------ */
+  function update(dt) {
+    if (state === 'play') {
+      var rem = dt, guard = 0;
+      while (rem > 1e-6 && guard++ < 24 && state === 'play') {
+        var s = Math.min(1 / 120, rem);
+        stepPhysics(s);
+        rem -= s;
+      }
+      if (state === 'play') levelTime += dt;
+    }
+    updateParticles(dt);
+
+    var target = clamp(player.x + player.w / 2 - W * 0.42, 0, Math.max(0, level.worldW - W));
+    if (Math.abs(target - cam.x) > 600) cam.x = target;
+    else cam.x = lerp(cam.x, target, Math.min(1, dt * 9));
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Background
+   * ------------------------------------------------------------------ */
+  function drawCloud(x, y, s) {
+    ctx.beginPath();
+    ctx.arc(x, y, 26 * s, 0, Math.PI * 2);
+    ctx.arc(x + 30 * s, y - 12 * s, 32 * s, 0, Math.PI * 2);
+    ctx.arc(x + 66 * s, y, 24 * s, 0, Math.PI * 2);
+    ctx.arc(x + 32 * s, y + 12 * s, 26 * s, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawHills(color, parallax, yBase, radius, step, phase) {
+    var scroll = cam.x * parallax;
+    var i0 = Math.floor(scroll / step) - 1;
+    var i1 = i0 + Math.ceil(W / step) + 3;
+    ctx.fillStyle = color;
+    for (var i = i0; i <= i1; i++) {
+      var x = i * step - scroll + step * 0.5;
+      var k = Math.abs(Math.sin(i * 1.7 + phase));
+      var r = radius * (0.72 + 0.42 * k);
+      var y = yBase + Math.sin(i * 0.9 + phase) * 12;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillRect(x - r, y, r * 2, H - y);
+    }
+  }
+
+  function drawBackground(t) {
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, theme.sky[0]);
+    g.addColorStop(1, theme.sky[1]);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    if (theme.stars) {
+      ctx.fillStyle = '#ffffff';
+      for (var i = 0; i < stars.length; i++) {
+        var s = stars[i];
+        ctx.globalAlpha = 0.28 + 0.6 * Math.abs(Math.sin(t * 1.4 + s.p));
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    if (theme.orb) {
+      var ox = theme.orb.x * W, oy = theme.orb.y * H, r = theme.orb.r;
+      var gl = ctx.createRadialGradient(ox, oy, r * 0.4, ox, oy, r * 3.4);
+      gl.addColorStop(0, theme.orb.glow);
+      gl.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = gl;
+      ctx.beginPath();
+      ctx.arc(ox, oy, r * 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = theme.orb.core;
+      ctx.beginPath();
+      ctx.arc(ox, oy, r, 0, Math.PI * 2);
+      ctx.fill();
+      if (theme.orb.craters) {
+        ctx.fillStyle = 'rgba(180,195,235,.35)';
+        theme.orb.craters.forEach(function (c) {
+          ctx.beginPath();
+          ctx.arc(ox + c[0] * r, oy + c[1] * r, c[2] * r, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+    }
+
+    var span = 1500;
+    ctx.fillStyle = theme.cloud;
+    for (var c = 0; c < cloudSeeds.length; c++) {
+      var cl = cloudSeeds[c];
+      var cx = ((cl.x - cam.x * 0.18) % span + span) % span - 280;
+      drawCloud(cx, cl.y, cl.s);
+    }
+
+    drawHills(theme.hillsFar, 0.22, 470, 120, 210, 0.6);
+    drawHills(theme.hillsNear, 0.45, 508, 150, 300, 2.3);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  World drawing
+   * ------------------------------------------------------------------ */
+  function drawBlock(b) {
+    var x = b.x, y = b.y, w = b.w, h = b.h;
+    var cap = b.ground ? 16 : 13;
+    var g = ctx.createLinearGradient(0, y, 0, y + h);
+    g.addColorStop(0, theme.dirt);
+    g.addColorStop(1, theme.dirtDark);
+    ctx.fillStyle = g;
+    rr(x, y, w, h, b.ground ? 0 : 7);
+    ctx.fill();
+
+    ctx.fillStyle = theme.dots || 'rgba(0,0,0,.12)';
+    if (b.dots) {
+      ctx.fillStyle = theme.speck;
+      for (var i = 0; i < b.dots.length; i++) {
+        var d = b.dots[i];
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.fillStyle = theme.grass;
+    ctx.beginPath();
+    ctx.moveTo(x, y + cap);
+    ctx.lineTo(x, y + 6);
+    ctx.quadraticCurveTo(x, y, x + 6, y);
+    ctx.lineTo(x + w - 6, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + 6);
+    ctx.lineTo(x + w, y + cap);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = theme.grassDark;
+    ctx.fillRect(x, y + cap - 4, w, 4);
+  }
+
+  function drawBlocks() {
+    for (var i = 0; i < level.solids.length; i++) {
+      var b = level.solids[i];
+      if (b.wall) continue;
+      if (b.x + b.w < cam.x - 40 || b.x > cam.x + W + 40) continue;
+      drawBlock(b);
+    }
+  }
+
+  function drawCoinAt(x, y, phase, t, scale) {
+    var bob = Math.sin(t * 2.2 + phase) * 4;
+    var yy = y + bob;
+    var sp = Math.abs(Math.cos(t * 3 + phase));
+    var hw = (3 + sp * 8) * scale;
+    var glow = ctx.createRadialGradient(x, yy, 2, x, yy, 22 * scale);
+    glow.addColorStop(0, 'rgba(255,226,120,.45)');
+    glow.addColorStop(1, 'rgba(255,226,120,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, yy, 22 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f5b418';
+    ctx.beginPath();
+    ctx.ellipse(x, yy, hw, 11 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffe27a';
+    ctx.beginPath();
+    ctx.ellipse(x, yy, Math.max(1, hw * 0.55), 7.4 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawCoins(t) {
+    for (var i = 0; i < level.coins.length; i++) {
+      var c = level.coins[i];
+      if (c.taken) continue;
+      if (c.x < cam.x - 40 || c.x > cam.x + W + 40) continue;
+      drawCoinAt(c.x, c.y, c.phase, t, 1);
+    }
+  }
+
+  function drawFlag(t) {
+    var fx = level.flagX;
+    if (fx < cam.x - 200 || fx > cam.x + W + 200) return;
+    var top = GROUND_Y - 190;
+
+    // glow pad on the ground
+    var gp = ctx.createRadialGradient(fx, GROUND_Y, 4, fx, GROUND_Y, 120);
+    gp.addColorStop(0, 'rgba(255,226,120,.28)');
+    gp.addColorStop(1, 'rgba(255,226,120,0)');
+    ctx.fillStyle = gp;
+    ctx.beginPath();
+    ctx.arc(fx, GROUND_Y, 120, 0, Math.PI * 2);
+    ctx.fill();
+
+    // pole
+    ctx.fillStyle = '#cfd8e4';
+    rr(fx - 3, top, 6, 190, 3);
+    ctx.fill();
+    // knob
+    ctx.fillStyle = '#ffd447';
+    ctx.beginPath();
+    ctx.arc(fx, top - 4, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // wavy cloth
+    ctx.fillStyle = '#f2545b';
+    ctx.beginPath();
+    ctx.moveTo(fx + 3, top + 8);
+    for (var i = 1; i <= 12; i++) {
+      var u = i / 12;
+      ctx.lineTo(fx + 3 + u * 92, top + 8 + Math.sin(u * 5 - t * 5) * 7 * u);
+    }
+    for (var j = 12; j >= 0; j--) {
+      var v = j / 12;
+      ctx.lineTo(fx + 3 + v * 92, top + 62 + Math.sin(v * 5 - t * 5) * 7 * v + v * 5);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,.12)';
+    ctx.beginPath();
+    ctx.moveTo(fx + 3, top + 40);
+    ctx.lineTo(fx + 3 + 92, top + 40);
+    ctx.lineTo(fx + 3 + 92, top + 50);
+    ctx.lineTo(fx + 3, top + 50);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawPlayer() {
+    var p = player;
+    var cx = p.x + p.w / 2, feet = p.y + p.h;
+
+    ctx.save();
+    ctx.translate(cx, feet);
+    ctx.scale(p.sx, p.sy);
+
+    // feet
+    ctx.fillStyle = '#c05a20';
+    ctx.beginPath();
+    ctx.ellipse(-9, -2, 8.5, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(9, -2, 8.5, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // body
+    var g = ctx.createLinearGradient(0, -p.h, 0, 0);
+    g.addColorStop(0, '#ffc063');
+    g.addColorStop(1, '#f08b2e');
+    ctx.fillStyle = g;
+    rr(-p.w / 2, -p.h, p.w, p.h, 13);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(110,45,10,.32)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // eyes
+    var fx = p.facing * 4;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-6 + fx, -p.h + 16, 5.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(6 + fx, -p.h + 16, 5.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3a2a1c';
+    ctx.beginPath();
+    ctx.arc(-6 + fx + p.facing * 1.7, -p.h + 16, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(6 + fx + p.facing * 1.7, -p.h + 16, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // mouth
+    ctx.strokeStyle = 'rgba(90,40,10,.55)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0 + fx * 0.5, -p.h + 27, 4, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  HUD + panels
+   * ------------------------------------------------------------------ */
+  function pill(x, y, w, h, r) {
+    ctx.fillStyle = 'rgba(8,14,26,.42)';
+    rr(x, y, w, h, r);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.18)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+  function fmt(sec) {
+    return sec.toFixed(1) + 's';
+  }
+
+  function drawHUD() {
+    ctx.save();
+    ctx.textBaseline = 'middle';
+
+    var label = collected + ' / ' + level.coins.length;
+    ctx.font = FONT(20);
+    var tw = ctx.measureText(label).width;
+    pill(18, 16, tw + 58, 42, 21);
+    drawCoinAt(46, 37, 0, 0, 0.85);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, 64, 38);
+
+    ctx.textAlign = 'center';
+    ctx.font = FONT(14, 700);
+    ctx.fillStyle = 'rgba(255,255,255,.7)';
+    ctx.fillText('LEVEL ' + (levelIndex + 1) + ' OF ' + LEVELS.length, W / 2, 28);
+    ctx.font = FONT(21);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(level.name, W / 2, 52);
+    ctx.textAlign = 'left';
+
+    var time = fmt(levelTime);
+    ctx.font = FONT(20);
+    var w2 = ctx.measureText(time).width;
+    pill(W - 24 - (w2 + 30), 16, w2 + 30, 42, 21);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'right';
+    ctx.fillText(time, W - 39, 38);
+    ctx.restore();
+  }
+
+  function card(x, y, w, h) {
+    ctx.fillStyle = 'rgba(10,17,31,.93)';
+    rr(x, y, w, h, 22);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.16)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  function pulseText(text, y, color, size) {
+    var a = 0.55 + 0.45 * Math.sin(performance.now() / 320);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = color || '#ffd447';
+    ctx.font = FONT(size || 22);
+    ctx.fillText(text, W / 2, y);
+    ctx.globalAlpha = 1;
+  }
+
+  function drawTitle() {
+    ctx.fillStyle = 'rgba(6,10,22,.52)';
+    ctx.fillRect(0, 0, W, H);
+    var w = 640, h = 326, x = (W - w) / 2, y = (H - h) / 2;
+    card(x, y, w, h);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = FONT(58);
+    ctx.fillText('COIN RUN', W / 2, y + 88);
+    ctx.font = FONT(18, 600);
+    ctx.fillStyle = 'rgba(255,255,255,.8)';
+    ctx.fillText('Four levels. Grab the coins. Reach the flag.', W / 2, y + 128);
+    ctx.font = FONT(17, 600);
+    ctx.fillStyle = 'rgba(255,255,255,.62)';
+    ctx.fillText('\u2190 \u2192   or   A D    run', W / 2, y + 182);
+    ctx.fillText('SPACE  /  W  /  \u2191    jump  (hold for a higher jump)', W / 2, y + 208);
+    ctx.fillText('R   restart the level', W / 2, y + 234);
+    pulseText('Press SPACE or tap to start', y + 288);
+    ctx.textAlign = 'left';
+  }
+
+  function drawLevelClear() {
+    ctx.fillStyle = 'rgba(6,10,22,.55)';
+    ctx.fillRect(0, 0, W, H);
+    var w = 560, h = 268, x = (W - w) / 2, y = (H - h) / 2;
+    card(x, y, w, h);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = FONT(40);
+    ctx.fillText('LEVEL ' + (levelIndex + 1) + ' CLEAR!', W / 2, y + 78);
+    ctx.font = FONT(20, 600);
+    ctx.fillStyle = 'rgba(255,255,255,.82)';
+    ctx.fillText('Coins   ' + collected + ' / ' + level.coins.length, W / 2, y + 126);
+    ctx.fillText('Time    ' + fmt(levelTime), W / 2, y + 156);
+    if (collected === level.coins.length) {
+      ctx.fillStyle = '#ffd447';
+      ctx.font = FONT(17, 700);
+      ctx.fillText('Every coin collected.', W / 2, y + 186);
+    }
+    pulseText('Press SPACE to continue', y + 230);
+    ctx.textAlign = 'left';
+  }
+
+  function drawComplete() {
+    ctx.fillStyle = 'rgba(6,10,22,.6)';
+    ctx.fillRect(0, 0, W, H);
+    var w = 580, h = 300, x = (W - w) / 2, y = (H - h) / 2;
+    card(x, y, w, h);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd447';
+    ctx.font = FONT(46);
+    ctx.fillText('YOU DID IT!', W / 2, y + 84);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = FONT(19, 600);
+    ctx.fillText('All ' + LEVELS.length + ' levels cleared', W / 2, y + 124);
+    ctx.fillStyle = 'rgba(255,255,255,.82)';
+    ctx.font = FONT(20, 600);
+    ctx.fillText('Coins   ' + totalCoins + ' / ' + totalPossible, W / 2, y + 172);
+    ctx.fillText('Total time   ' + fmt(totalTime), W / 2, y + 204);
+    pulseText('Press SPACE to play again', y + 262);
+    ctx.textAlign = 'left';
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Render + loop
+   * ------------------------------------------------------------------ */
+  function render(t) {
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+
+    drawBackground(t);
+
+    ctx.save();
+    ctx.translate(-cam.x, 0);
+    drawBlocks();
+    drawCoins(t);
+    drawFlag(t);
+    drawParticles();
+    drawPlayer();
+    ctx.restore();
+
+    if (state !== 'title') drawHUD();
+    if (state === 'title') drawTitle();
+    else if (state === 'levelclear') drawLevelClear();
+    else if (state === 'complete') drawComplete();
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = (now - last) / 1000;
+    last = now;
+    if (dt > 0.1) dt = 0.1;
+    update(dt);
+    render(now / 1000);
+    requestAnimationFrame(frame);
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Input
+   * ------------------------------------------------------------------ */
+  function action() {
+    initAudio();
+    if (state === 'title') { startGame(); return; }
+    if (state === 'levelclear') { nextLevel(); return; }
+    if (state === 'complete') { startGame(); return; }
+    keys.jump = true;
+    player.jumpBuf = JUMP_BUF;
+  }
+
+  window.addEventListener('keydown', function (e) {
+    var code = e.code;
+    if (code === 'ArrowLeft' || code === 'ArrowRight' || code === 'ArrowUp' ||
+        code === 'ArrowDown' || code === 'Space') e.preventDefault();
+    if (e.repeat) return;
+
+    if (code === 'ArrowLeft' || code === 'KeyA') keys.left = true;
+    else if (code === 'ArrowRight' || code === 'KeyD') keys.right = true;
+    else if (code === 'Space' || code === 'ArrowUp' || code === 'KeyW' || code === 'Enter') action();
+    else if (code === 'KeyR') {
+      if (state === 'complete') startGame();
+      else if (state === 'play' || state === 'levelclear') {
+        loadLevel(levelIndex);
+        state = 'play';
+      }
+    }
+  });
+
+  window.addEventListener('keyup', function (e) {
+    var code = e.code;
+    if (code === 'ArrowLeft' || code === 'KeyA') keys.left = false;
+    else if (code === 'ArrowRight' || code === 'KeyD') keys.right = false;
+    else if (code === 'Space' || code === 'ArrowUp' || code === 'KeyW' || code === 'Enter') keys.jump = false;
+  });
+
+  canvas.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    action();
+  });
+  canvas.addEventListener('pointerup', function () { keys.jump = false; });
+  canvas.addEventListener('pointercancel', function () { keys.jump = false; });
+  canvas.addEventListener('pointerleave', function () { keys.jump = false; });
+
+  function bindPad(el, onDown, onUp) {
+    el.addEventListener('pointerdown', function (e) {
+      e.preventDefault();
+      el.classList.add('on');
+      el.setPointerCapture && el.setPointerCapture(e.pointerId);
+      onDown();
+    });
+    function up(e) {
+      if (e) e.preventDefault();
+      el.classList.remove('on');
+      onUp();
+    }
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+    el.addEventListener('pointerleave', up);
+  }
+  bindPad(document.getElementById('btnLeft'),
+    function () { keys.left = true; },
+    function () { keys.left = false; });
+  bindPad(document.getElementById('btnRight'),
+    function () { keys.right = true; },
+    function () { keys.right = false; });
+  bindPad(document.getElementById('btnJump'),
+    function () { action(); },
+    function () { keys.jump = false; });
+
+  window.addEventListener('blur', function () {
+    keys.left = keys.right = keys.jump = false;
+  });
+
+  /* ------------------------------------------------------------------ *
+   *  Boot
+   * ------------------------------------------------------------------ */
+  loadLevel(0);
+  state = 'title';
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
